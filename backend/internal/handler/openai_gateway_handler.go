@@ -1046,6 +1046,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer workingLease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(forwardCtx, workingLease)
 			}
+			forwardCtx = pkghttputil.WithTokexStreamDrain(forwardCtx, reqStream)
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if videoSlotErr != nil {
@@ -1729,6 +1730,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			if isPoolAttemptMsg {
 				forwardCtx = attemptPolicyMsg.AttemptCtx
 			}
+			forwardCtx = pkghttputil.WithTokexStreamDrain(forwardCtx, reqStream)
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		var cyberBlockBodyMsg []byte

@@ -8,6 +8,17 @@ import (
 
 const DefaultUpstreamDrainTimeout = 180 * time.Second
 
+type tokexStreamKey struct{}
+
+// WithTokexStreamDrain marks streaming HTTP forwards without detaching
+// scheduling, retries or non-streaming requests from client cancellation.
+func WithTokexStreamDrain(ctx context.Context, stream bool) context.Context {
+	if !stream {
+		return ctx
+	}
+	return context.WithValue(ctx, tokexStreamKey{}, true)
+}
+
 type upstreamDrainKey struct{}
 type upstreamDrainPolicy struct {
 	client  context.Context
@@ -43,6 +54,15 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 		return ctx, cancel
 	}
 	timeout := policy.timeout
+	if stream, _ := parent.Value(tokexStreamKey{}).(bool); stream && timeout <= 0 {
+		// The gateway already waited up to 18s for usage before closing
+		// this connection. Never grant another window to a fresh attempt.
+		if policy.client.Err() != nil {
+			cancel()
+			return ctx, cancel
+		}
+		timeout = 2 * time.Second
+	}
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}

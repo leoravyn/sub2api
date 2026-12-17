@@ -45,13 +45,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Preserve standalone TOKEX overlay files
-          mkdir -p "$RUNNER_TEMP/tokex-overlay/backend/internal/service" "$RUNNER_TEMP/tokex-overlay/.github/workflows"
-          cp backend/internal/service/openai_tokex_headers.go "$RUNNER_TEMP/tokex-overlay/backend/internal/service/"
-          cp backend/internal/service/openai_tokex_headers_test.go "$RUNNER_TEMP/tokex-overlay/backend/internal/service/"
-          cp .github/workflows/tokex-sync-build.yml "$RUNNER_TEMP/tokex-overlay/.github/workflows/"
-
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Each synced overlay introduces the standalone headers file.
+            # Diff from its parent to include subsequent local fixes too.
+            OVERLAY=$(git log -1 --format=%H --diff-filter=A -- backend/internal/service/openai_tokex_headers.go)
+            test -n "$OVERLAY"
+            git diff --binary "$OVERLAY^" HEAD -- .github/workflows/tokex-sync-build.yml \
+              backend/internal/service/openai_tokex_headers{,_test}.go \
+              backend/internal/handler/openai_{chat_completions,gateway_handler}.go \
+              backend/internal/pkg/httputil/{upstream_drain,tokex_stream_test}.go > "$RUNNER_TEMP/tokex.patch"
+
             git remote remove upstream 2>/dev/null || true
             git remote add upstream https://github.com/Wei-Shaw/sub2api.git
 
@@ -72,17 +75,16 @@ jobs:
             fi
 
             git checkout --detach "$UPSTREAM_SHA"
-            cp -R "$RUNNER_TEMP/tokex-overlay/." ./
+            git apply --index "$RUNNER_TEMP/tokex.patch"
 
             if [ "$SYNC_BRANCH" = "true" ]; then
               git config user.name "tokex-bot"
               git config user.email "tokex-bot@users.noreply.github.com"
-              git add backend/internal/service/openai_tokex_headers.go backend/internal/service/openai_tokex_headers_test.go .github/workflows/tokex-sync-build.yml
               ORIGIN_PARENT=$(git rev-parse -q --verify origin/tokex~1 || true)
               ORIGIN_TREE=$(git rev-parse -q --verify 'origin/tokex^{tree}' || true)
               NEW_TREE=$(git write-tree)
               if [ "$UPSTREAM_SHA" != "$ORIGIN_PARENT" ] || [ "$NEW_TREE" != "$ORIGIN_TREE" ]; then
-                git commit -m "tokex: apply OpenAI Codex header allowlist patch on ${TARGET_REF}"
+                git commit -m "tokex: apply OpenAI headers and stream drain patch on ${TARGET_REF}"
                 git branch -f tokex HEAD
                 git push --force-with-lease origin HEAD:refs/heads/tokex
               else
@@ -110,9 +112,11 @@ jobs:
           cache: true
           cache-dependency-path: backend/go.sum
 
-      - name: Run TOKEX header allowlist unit test
+      - name: Test TOKEX headers and bounded streaming drain
         working-directory: backend
-        run: go test -v ./internal/service -run TestTokexOpenAICodexHeaderAllowlists
+        run: |
+          go test -v ./internal/service -run TestTokexOpenAICodexHeaderAllowlists
+          go test -v ./internal/pkg/httputil ./internal/repository -run 'Test(TokexStreamDrain|UpstreamDrain|HTTPUpstreamDrain)'
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
