@@ -1,0 +1,151 @@
+name: TOKEX Sync & Build (ARM64)
+
+on:
+  push:
+    branches:
+      - tokex
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream Wei-Shaw/sub2api ref: 'latest' (latest release tag), a tag (e.g. v0.2.30), or 'main'"
+        required: false
+        default: 'latest'
+        type: string
+      sync_branch:
+        description: "Update tokex branch onto resolved upstream ref (workflow_dispatch only)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: tokex-sync-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-test-build:
+    name: Sync, Test & Push ARM64 Image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout tokex branch
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream and overlay TOKEX patch
+        id: sync
+        env:
+          UPSTREAM_REF_INPUT: ${{ github.event.inputs.upstream_ref || 'latest' }}
+          SYNC_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_branch == true }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          # Preserve standalone TOKEX overlay files
+          mkdir -p "$RUNNER_TEMP/tokex-overlay/backend/internal/service" "$RUNNER_TEMP/tokex-overlay/.github/workflows"
+          cp backend/internal/service/openai_tokex_headers.go "$RUNNER_TEMP/tokex-overlay/backend/internal/service/"
+          cp backend/internal/service/openai_tokex_headers_test.go "$RUNNER_TEMP/tokex-overlay/backend/internal/service/"
+          cp .github/workflows/tokex-sync-build.yml "$RUNNER_TEMP/tokex-overlay/.github/workflows/"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            git remote remove upstream 2>/dev/null || true
+            git remote add upstream https://github.com/Wei-Shaw/sub2api.git
+
+            TARGET_REF="$UPSTREAM_REF_INPUT"
+            if [ "$TARGET_REF" = "latest" ]; then
+              TARGET_REF=$(curl -fsSL https://api.github.com/repos/Wei-Shaw/sub2api/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+              echo "Resolved latest upstream release: $TARGET_REF"
+            fi
+
+            git fetch upstream "$TARGET_REF" --tags --force
+            if git rev-parse -q --verify "refs/tags/$TARGET_REF" >/dev/null 2>&1; then
+              UPSTREAM_SHA=$(git rev-parse "refs/tags/$TARGET_REF^{commit}")
+            elif git rev-parse -q --verify "upstream/$TARGET_REF" >/dev/null 2>&1; then
+              UPSTREAM_SHA=$(git rev-parse "upstream/$TARGET_REF^{commit}")
+            else
+              git fetch upstream "$TARGET_REF"
+              UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+            fi
+
+            git checkout --detach "$UPSTREAM_SHA"
+            cp -R "$RUNNER_TEMP/tokex-overlay/." ./
+
+            if [ "$SYNC_BRANCH" = "true" ]; then
+              git config user.name "tokex-bot"
+              git config user.email "tokex-bot@users.noreply.github.com"
+              git add backend/internal/service/openai_tokex_headers.go backend/internal/service/openai_tokex_headers_test.go .github/workflows/tokex-sync-build.yml
+              ORIGIN_PARENT=$(git rev-parse -q --verify origin/tokex~1 || true)
+              ORIGIN_TREE=$(git rev-parse -q --verify 'origin/tokex^{tree}' || true)
+              NEW_TREE=$(git write-tree)
+              if [ "$UPSTREAM_SHA" != "$ORIGIN_PARENT" ] || [ "$NEW_TREE" != "$ORIGIN_TREE" ]; then
+                git commit -m "tokex: apply OpenAI Codex header allowlist patch on ${TARGET_REF}"
+                git branch -f tokex HEAD
+                git push --force-with-lease origin HEAD:refs/heads/tokex
+              else
+                echo "tokex branch is already up to date at $TARGET_REF"
+              fi
+            fi
+          fi
+
+          BASE_VERSION=$(tr -d '\r\n' < backend/cmd/server/VERSION)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [[ "${TARGET_REF:-}" == v* ]]; then
+            BASE_VERSION="${TARGET_REF#v}"
+          fi
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          echo "version=${BASE_VERSION}-tokex" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Built version=${BASE_VERSION}-tokex sha=${SHORT_SHA}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          check-latest: false
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Run TOKEX header allowlist unit test
+        working-directory: backend
+        run: go test -v ./internal/service -run TestTokexOpenAICodexHeaderAllowlists
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/leoravyn/tokex-pool
+
+      - name: Build & push ARM64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.sync.outputs.version }}
+            COMMIT=${{ steps.sync.outputs.full_sha }}
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+          tags: |
+            ghcr.io/leoravyn/tokex-pool:latest
+            ghcr.io/leoravyn/tokex-pool:${{ steps.sync.outputs.version }}
+            ghcr.io/leoravyn/tokex-pool:${{ steps.sync.outputs.short_sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=tokex-pool-arm64
+          cache-to: type=gha,scope=tokex-pool-arm64,mode=max
