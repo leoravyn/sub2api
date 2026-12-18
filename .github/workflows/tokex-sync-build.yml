@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - tokex
+      - tokex-pool-ab
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -51,6 +52,7 @@ jobs:
             OVERLAY=$(git log -1 --format=%H --diff-filter=A -- backend/internal/service/openai_tokex_headers.go)
             test -n "$OVERLAY"
             git diff --binary "$OVERLAY^" HEAD -- .github/workflows/tokex-sync-build.yml \
+              backend/internal/service/concurrency_service{,_test}.go \
               backend/internal/service/openai_tokex_headers{,_test}.go \
               backend/internal/handler/openai_{chat_completions,gateway_handler}.go \
               backend/internal/pkg/httputil/{upstream_drain,tokex_stream_test}.go > "$RUNNER_TEMP/tokex.patch"
@@ -115,7 +117,7 @@ jobs:
       - name: Test TOKEX headers and bounded streaming drain
         working-directory: backend
         run: |
-          go test -v ./internal/service -run TestTokexOpenAICodexHeaderAllowlists
+          go test -v -tags=unit ./internal/service -run 'Test(TokexOpenAICodexHeaderAllowlists|CleanupStaleProcessSlots|StartSlotCleanupWorker|RefreshIfNeeded_(LockHeld|LockErrorDegrades|ReleasesDistributedLockAfterParentCancellation|LocalMutexSerializesConcurrent)|UsageRecordWorkerPool_SubmitAfterStop)'
           go test -v ./internal/pkg/httputil ./internal/repository -run 'Test(TokexStreamDrain|UpstreamDrain|HTTPUpstreamDrain)'
 
       - name: Set up Docker Buildx
@@ -134,6 +136,25 @@ jobs:
         with:
           images: ghcr.io/leoravyn/tokex-pool
 
+      - name: Select image tags
+        id: publish
+        env:
+          REVISION: ${{ steps.sync.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.sync.outputs.short_sha }}
+          VERSION: ${{ steps.sync.outputs.version }}
+        run: |
+          {
+            echo 'tags<<EOF'
+            if [ "$GITHUB_REF" = refs/heads/tokex ]; then
+              echo "ghcr.io/leoravyn/tokex-pool:latest"
+              echo "ghcr.io/leoravyn/tokex-pool:$VERSION"
+              echo "ghcr.io/leoravyn/tokex-pool:$SHORT_SHA"
+            else
+              echo "ghcr.io/leoravyn/tokex-pool:lab-$REVISION"
+            fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build & push ARM64 image
         uses: docker/build-push-action@v7
         with:
@@ -146,10 +167,9 @@ jobs:
             COMMIT=${{ steps.sync.outputs.full_sha }}
             GOPROXY=https://proxy.golang.org,direct
             GOSUMDB=sum.golang.org
-          tags: |
-            ghcr.io/leoravyn/tokex-pool:latest
-            ghcr.io/leoravyn/tokex-pool:${{ steps.sync.outputs.version }}
-            ghcr.io/leoravyn/tokex-pool:${{ steps.sync.outputs.short_sha }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.publish.outputs.tags }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.revision=${{ steps.sync.outputs.full_sha }}
           cache-from: type=gha,scope=tokex-pool-arm64
           cache-to: type=gha,scope=tokex-pool-arm64,mode=max

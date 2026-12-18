@@ -186,7 +186,19 @@ func TestCleanupStaleProcessSlots_NilCache(t *testing.T) {
 	require.NoError(t, svc.CleanupStaleProcessSlots(context.Background()))
 }
 
+func TestCleanupStaleProcessSlots_SharedPoolStartup(t *testing.T) {
+	t.Setenv("TOKEX_POOL_SHARED_SLOTS", "1")
+	cache := &trackingConcurrencyCache{}
+	ProvideConcurrencyService(cache, nil, nil)
+	require.Empty(t, cache.cleanupPrefix)
+
+	t.Setenv("TOKEX_POOL_SHARED_SLOTS", "")
+	ProvideConcurrencyService(cache, nil, nil)
+	require.Equal(t, RequestIDPrefix(), cache.cleanupPrefix)
+}
+
 func TestCleanupStaleProcessSlots_DelegatesPrefix(t *testing.T) {
+	t.Setenv("TOKEX_POOL_SHARED_SLOTS", "")
 	cache := &trackingConcurrencyCache{}
 	svc := NewConcurrencyService(cache)
 	require.NoError(t, svc.CleanupStaleProcessSlots(context.Background()))

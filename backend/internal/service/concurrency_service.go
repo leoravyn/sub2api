@@ -210,6 +210,11 @@ func generateRequestID() string {
 }
 
 func (s *ConcurrencyService) CleanupStaleProcessSlots(ctx context.Context) error {
+	// During a rolling release other prefixes may still own live slots and waiters.
+	// Normal releases and TTL-based cleanup remain enabled.
+	if os.Getenv("TOKEX_POOL_SHARED_SLOTS") == "1" {
+		return nil
+	}
 	if s == nil || s.cache == nil {
 		return nil
 	}
